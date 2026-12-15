@@ -33,6 +33,13 @@ DEFAULTS = {
     "max_hours": "0",            # 社辦預約單次最長幾小時 (0 = 不限制)
 }
 
+# 重要活動的人數統計方式
+MODE_LABEL = {
+    "none": "📌 不統計人數",
+    "required": "📢 必到活動",
+    "voluntary": "🙋 自願參加",
+}
+
 
 # =====================
 # 時間 / 文字工具
@@ -146,6 +153,20 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 )
 """)
+# 活動出席紀錄：status = 'join' (自願報名) / 'absent' (必到活動請假)
+conn.execute("""
+CREATE TABLE IF NOT EXISTS attendance (
+    booking_id INTEGER NOT NULL,
+    user TEXT NOT NULL,
+    user_name TEXT,
+    status TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (booking_id, user)
+)
+""")
+# 舊資料庫自動補上「統計類型」欄位 (none / required / voluntary)，舊活動預設為 none
+if "mode" not in [r["name"] for r in conn.execute("PRAGMA table_info(bookings_v2)")]:
+    conn.execute("ALTER TABLE bookings_v2 ADD COLUMN mode TEXT NOT NULL DEFAULT 'none'")
 conn.commit()
 
 
@@ -227,6 +248,7 @@ def cleanup_expired() -> int:
     cur = conn.execute(
         "DELETE FROM bookings_v2 WHERE (date || ' ' || end_time) <= ?", (cutoff,)
     )
+    conn.execute("DELETE FROM attendance WHERE booking_id NOT IN (SELECT id FROM bookings_v2)")
     conn.commit()
     return cur.rowcount
 
@@ -243,13 +265,54 @@ def find_conflict(d: date, s_min: int, e_min: int, exclude_id=None):
     return None
 
 
-def insert_booking(kind, d: date, s: str, e: str, event: str, user):
+def insert_booking(kind, d: date, s: str, e: str, event: str, user, mode: str = "none"):
     conn.execute(
-        "INSERT INTO bookings_v2 (kind,date,start_time,end_time,event,user,user_name) "
-        "VALUES (?,?,?,?,?,?,?)",
-        (kind, d.isoformat(), s, e, event, str(user.id), user.display_name),
+        "INSERT INTO bookings_v2 (kind,date,start_time,end_time,event,user,user_name,mode) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (kind, d.isoformat(), s, e, event, str(user.id), user.display_name, mode),
     )
     conn.commit()
+
+
+# ---- 活動出席 (自願報名 / 必到請假) ----
+def get_attendance(booking_id: int, user_id: int):
+    return conn.execute(
+        "SELECT * FROM attendance WHERE booking_id = ? AND user = ?",
+        (booking_id, str(user_id)),
+    ).fetchone()
+
+
+def set_attendance(booking_id: int, user, status: str, reason=None):
+    conn.execute(
+        "INSERT INTO attendance (booking_id, user, user_name, status, reason) "
+        "VALUES (?,?,?,?,?) "
+        "ON CONFLICT(booking_id, user) DO UPDATE SET user_name=excluded.user_name, "
+        "status=excluded.status, reason=excluded.reason",
+        (booking_id, str(user.id), user.display_name, status, reason),
+    )
+    conn.commit()
+
+
+def clear_attendance(booking_id: int, user_id: int):
+    conn.execute(
+        "DELETE FROM attendance WHERE booking_id = ? AND user = ?",
+        (booking_id, str(user_id)),
+    )
+    conn.commit()
+
+
+def open_counted_event(booking_id: int):
+    """還沒結束、而且有開啟人數統計的重要活動；不符合就回傳 None"""
+    n = now()
+    for b in load_bookings():
+        if (
+            b["id"] == booking_id
+            and b["kind"] == "event"
+            and b["mode"] != "none"
+            and b["end_dt"] > n
+        ):
+            return b
+    return None
 
 
 # =====================
@@ -312,6 +375,7 @@ def validate_slot(kind, d: date, start_s, end_s, exclude_id=None):
 # =====================
 intents = discord.Intents.default()
 intents.message_content = True
+intents.members = True  # 統計身分組人數需要 (Developer Portal 要開 SERVER MEMBERS INTENT)
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 
@@ -365,6 +429,12 @@ def event_block(b, guild, today: date) -> str:
         f"👤 {clean(trunc(disp_name(guild, b), 16))}",
         countdown(b["d"], today),
     ]
+    mode_line = {
+        "required": "📢 必到 (不能來要請假)",
+        "voluntary": "🙋 自願參加 (歡迎報名)",
+    }.get(b.get("mode"))
+    if mode_line:
+        lines.insert(3, mode_line)  # 放在時間下面、建立者上面
     return block("fix", lines)
 
 
@@ -566,13 +636,15 @@ async def set_calendar_channel(guild, channel):
 # =====================
 # 預約表單
 # =====================
-async def finish_booking(interaction, kind, d, start_s, end_s, event, is_event=False):
+async def finish_booking(
+    interaction, kind, d, start_s, end_s, event, is_event=False, mode="none"
+):
     """共用流程：檢查時間 -> 合理性 -> 衝突 -> 存入 -> 提示 3 秒 -> 更新行事曆"""
     err, s, e = validate_slot(kind, d, start_s, end_s)
     if err:
         return await reject(interaction, err)
 
-    insert_booking(kind, d, s[1], e[1], event, interaction.user)  # 以使用者 ID 儲存
+    insert_booking(kind, d, s[1], e[1], event, interaction.user, mode)  # 以使用者 ID 儲存
 
     label = "重要活動已新增" if is_event else "預約成功"
     note = ""
@@ -585,7 +657,7 @@ async def finish_booking(interaction, kind, d, start_s, end_s, event, is_event=F
 
 
 class PracticeModal(Modal, title="社辦預約"):
-    event = TextInput(label="活動名稱", placeholder="例: 團練 / 個人練習", max_length=50)
+    event = TextInput(label="歌曲名稱", max_length=50)
     date_in = TextInput(label="日期", placeholder="例: 6/20", max_length=10)
     start = TextInput(label="開始時間", placeholder="例: 18:00", max_length=5)
     end = TextInput(label="結束時間", placeholder="例: 21:00", max_length=5)
@@ -606,6 +678,10 @@ class EventModal(Modal, title="新增重要活動"):
     date_in = TextInput(label="日期", placeholder="例: 12/25", max_length=10)
     start = TextInput(label="開始時間", placeholder="例: 18:00", max_length=5)
     end = TextInput(label="結束時間", placeholder="例: 21:00", max_length=5)
+
+    def __init__(self, mode: str = "none"):
+        super().__init__()
+        self.mode = mode  # none / required / voluntary
 
     async def on_submit(self, interaction: discord.Interaction):
         if not is_admin(interaction.user):
@@ -629,7 +705,7 @@ class EventModal(Modal, title="新增重要活動"):
         await finish_booking(
             interaction, "event", d,
             self.start.value, self.end.value, self.event.value.strip(),
-            is_event=True,
+            is_event=True, mode=self.mode,
         )
 
 
@@ -781,6 +857,191 @@ class CancelView(View):
 
 
 # =====================
+# 重要活動：人數統計 (必到請假 / 自願報名)
+# =====================
+class ModeView(View):
+    """選擇「人數統計方式」：新增活動前、變更既有活動時共用"""
+
+    def __init__(self, owner_id: int, on_pick):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.on_pick = on_pick   # async (interaction, mode)
+        self.origin = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ 這不是你的選單", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="必到活動", emoji="📢", style=discord.ButtonStyle.danger)
+    async def pick_required(self, interaction: discord.Interaction, button: Button):
+        self.stop()
+        await self.on_pick(interaction, "required")
+
+    @discord.ui.button(label="自願參加", emoji="🙋", style=discord.ButtonStyle.green)
+    async def pick_voluntary(self, interaction: discord.Interaction, button: Button):
+        self.stop()
+        await self.on_pick(interaction, "voluntary")
+
+    @discord.ui.button(label="不統計", emoji="📌", style=discord.ButtonStyle.secondary)
+    async def pick_none(self, interaction: discord.Interaction, button: Button):
+        self.stop()
+        await self.on_pick(interaction, "none")
+
+    async def on_timeout(self):
+        if self.origin is not None:
+            try:
+                await self.origin.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+
+class AbsentModal(Modal, title="請假"):
+    reason = TextInput(label="請假原因", placeholder="例: 當天有考試", max_length=100)
+
+    def __init__(self, booking_id: int, parent_view):
+        super().__init__()
+        self.booking_id = booking_id
+        self.parent_view = parent_view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        b = open_counted_event(self.booking_id)
+        if b is None or b["mode"] != "required":
+            return await reject(interaction, "這個活動已經結束，或不需要請假")
+
+        set_attendance(b["id"], interaction.user, "absent", self.reason.value.strip())
+        await interaction.response.send_message(
+            f"🙅 已請假：{b['event']}", ephemeral=True, delete_after=3
+        )
+
+        # 把「選擇活動」的那則私人訊息收掉
+        self.parent_view.stop()
+        if self.parent_view.origin is not None:
+            try:
+                await self.parent_view.origin.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+
+class AttendView(View):
+    """成員自己的 報名 / 請假 選單：自願活動報名、必到活動請假"""
+
+    def __init__(self, owner, rows):
+        super().__init__(timeout=60)
+        self.owner_id = owner.id
+        self.origin = None
+        self.booking_id = None
+
+        options = []
+        for b in rows:
+            required = b["mode"] == "required"
+            label = (
+                f"{'📢' if required else '🙋'} {b['event']} | "
+                f"{fmt_date(b['d'], True)} {b['start_time']}-{b['end_time']}"
+            )
+            options.append(
+                discord.SelectOption(
+                    label=label[:100],
+                    value=str(b["id"]),
+                    description="必到 · 不能來要請假" if required else "自願參加",
+                )
+            )
+        self.select = Select(placeholder="選擇活動", options=options, row=0)
+        self.select.callback = self.on_select
+        self.add_item(self.select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ 這不是你的選單", ephemeral=True)
+            return False
+        return True
+
+    async def on_select(self, interaction: discord.Interaction):
+        self.booking_id = int(self.select.values[0])
+        for o in self.select.options:
+            o.default = o.value == self.select.values[0]
+
+        b = open_counted_event(self.booking_id)
+        if b is None:
+            self.stop()
+            return await interaction.response.edit_message(
+                content="❌ 這個活動已經結束或不存在", view=None
+            )
+
+        mine = get_attendance(b["id"], interaction.user.id)
+        if b["mode"] == "required":
+            if mine and mine["status"] == "absent":
+                status = f"🙅 已請假 ({mine['reason'] or '未填寫'})"
+                self.act.label, self.act.emoji = "取消請假", "↩️"
+                self.act.style = discord.ButtonStyle.secondary
+            else:
+                status = "✅ 預計出席"
+                self.act.label, self.act.emoji = "我要請假", "🙅"
+                self.act.style = discord.ButtonStyle.danger
+        else:
+            if mine and mine["status"] == "join":
+                status = "🙋 已報名"
+                self.act.label, self.act.emoji = "取消報名", "❌"
+                self.act.style = discord.ButtonStyle.secondary
+            else:
+                status = "尚未報名"
+                self.act.label, self.act.emoji = "我要報名", "🙋"
+                self.act.style = discord.ButtonStyle.green
+        self.act.disabled = False
+
+        await interaction.response.edit_message(
+            content=(
+                f"**{b['event']}**　{fmt_date(b['d'], True)} {b['start_time']}–{b['end_time']}\n"
+                f"你目前的狀態：{status}"
+            ),
+            view=self,
+        )
+
+    @discord.ui.button(
+        label="請先選擇活動", style=discord.ButtonStyle.secondary, disabled=True, row=1
+    )
+    async def act(self, interaction: discord.Interaction, button: Button):
+        b = open_counted_event(self.booking_id) if self.booking_id else None
+        if b is None:
+            self.stop()
+            return await interaction.response.edit_message(
+                content="❌ 這個活動已經結束或不存在", view=None
+            )
+
+        mine = get_attendance(b["id"], interaction.user.id)
+        if b["mode"] == "required":
+            if mine and mine["status"] == "absent":
+                clear_attendance(b["id"], interaction.user.id)
+                text = f"↩️ 已取消請假：{b['event']}"
+            else:
+                # 請假要填原因：交給表單處理，送出後表單會自己收掉這個選單
+                return await interaction.response.send_modal(AbsentModal(b["id"], self))
+        else:
+            if mine and mine["status"] == "join":
+                clear_attendance(b["id"], interaction.user.id)
+                text = f"❌ 已取消報名：{b['event']}"
+            else:
+                set_attendance(b["id"], interaction.user, "join")
+                text = f"🙋 已報名：{b['event']}"
+
+        self.stop()
+        await interaction.response.edit_message(content=text, view=None)
+        await asyncio.sleep(3)
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
+
+    async def on_timeout(self):
+        if self.origin is not None:
+            try:
+                await self.origin.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+
+# =====================
 # 一般使用者的總選單 (永久按鈕，重啟後仍有效)
 # =====================
 def menu_embed() -> discord.Embed:
@@ -796,6 +1057,9 @@ def menu_embed() -> discord.Embed:
     )
     embed.add_field(
         name="✏️ 編輯我的預約", value="修改自己預約的名稱、日期、時間", inline=False
+    )
+    embed.add_field(
+        name="📣 活動報名 / 請假", value="自願活動在這裡報名，必到活動不能來請在這裡請假", inline=False
     )
     embed.add_field(name="📋 我的預約", value="查看你自己的預約", inline=False)
     return embed
@@ -819,7 +1083,24 @@ class MenuView(View):
     async def event_btn(self, interaction: discord.Interaction, button: Button):
         if not is_admin(interaction.user):
             return await reject(interaction, "只有管理員可以新增重要活動")
-        await interaction.response.send_modal(EventModal())
+
+        async def on_pick(inter: discord.Interaction, mode: str):
+            await inter.response.send_modal(EventModal(mode))
+            try:
+                await view.origin.delete_original_response()  # 收掉「選擇統計方式」
+            except discord.HTTPException:
+                pass
+
+        view = ModeView(interaction.user.id, on_pick)
+        view.origin = interaction
+        await interaction.response.send_message(
+            "🌟 這個活動要怎麼統計人數？\n"
+            "📢 **必到**：大家都要到，不能來的人要請假 (例: 驗團)\n"
+            "🙋 **自願參加**：想來的人自己報名\n"
+            "📌 **不統計**：只顯示在行事曆上",
+            view=view,
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="取消我的行程", emoji="🗑️", style=discord.ButtonStyle.red,
@@ -885,6 +1166,26 @@ class MenuView(View):
             f"📋 **我的預約** (共 {len(mine)} 筆)\n```\n{body}\n```",
             ephemeral=True,
             delete_after=30,
+        )
+
+    @discord.ui.button(
+        label="活動參加 / 請假", emoji="📣", style=discord.ButtonStyle.primary,
+        custom_id="menu:attend", row=2,
+    )
+    async def attend_btn(self, interaction: discord.Interaction, button: Button):
+        n = now()
+        rows = [
+            b for b in load_bookings()
+            if b["kind"] == "event" and b["mode"] != "none" and b["end_dt"] > n
+        ][:25]
+        if not rows:
+            return await interaction.response.send_message(
+                "📭 目前沒有需要參加或請假的活動", ephemeral=True, delete_after=5
+            )
+        view = AttendView(interaction.user, rows)
+        view.origin = interaction
+        await interaction.response.send_message(
+            "📣 請選擇活動", view=view, ephemeral=True
         )
 
 
@@ -1178,6 +1479,210 @@ class LimitsModal(Modal):
         )
 
 
+def stats_embed(guild, b, role_ids) -> discord.Embed:
+    """
+    管理員看的人數統計。
+    role_ids 為空 = 總計；有選身分組 = 每個身分組各算一份 (一個人有多個身分組會重複計算)。
+    """
+    esc = discord.utils.escape_markdown
+    mode = b["mode"]
+    embed = discord.Embed(title=f"📊 {b['event']}", color=0xE67E22)
+    head = f"{MODE_LABEL[mode]}　·　{fmt_date(b['d'], True)}　{b['start_time']}–{b['end_time']}"
+
+    if mode == "none":
+        embed.description = head + "\n\n這個活動沒有開啟人數統計。\n按下方「變更統計類型」可以開啟。"
+        return embed
+
+    # 必到活動 = 統計「請假」的人；自願活動 = 統計「報名」的人
+    want = "absent" if mode == "required" else "join"
+    hits = [
+        dict(r) for r in conn.execute(
+            "SELECT * FROM attendance WHERE booking_id = ? AND status = ? ORDER BY rowid",
+            (b["id"], want),
+        )
+    ]
+
+    groups, by_role = [], False
+    for rid in role_ids:
+        role = guild.get_role(rid)
+        if role:
+            groups.append((f"@{role.name}", {m.id for m in role.members if not m.bot}))
+            by_role = True
+    if not groups:
+        groups = [("總計", {m.id for m in guild.members if not m.bot})]
+
+    parts = [head]
+    for name, ids in groups:
+        mine = [r for r in hits if int(r["user"]) in ids]
+        total = len(ids)
+        title = f"**{esc(name)}**"
+
+        if mode == "required":
+            summary = (
+                f"{title}　應到 {total} 人　·　請假 **{len(mine)}** 人　·　"
+                f"預計出席 **{max(total - len(mine), 0)}** 人"
+            )
+            if not mine:
+                parts.append(f"{summary}\n🎉 沒有人請假")
+                continue
+            lines = [
+                f"・{esc(trunc(disp_name(guild, r), 16))}：{esc(trunc(r['reason'] or '未填寫', 30))}"
+                for r in mine
+            ]
+            shown, more = capped(lines, 15)
+            parts.append(summary + "\n" + "\n".join(shown) + (f"\n…還有 {more} 人" if more else ""))
+        else:
+            summary = f"{title}　已參加 **{len(mine)}** / {total} 人"
+            if not mine:
+                parts.append(f"{summary}\n(還沒有人報名)")
+                continue
+            names = [esc(trunc(disp_name(guild, r), 16)) for r in mine]
+            shown, more = capped(names, 30)
+            parts.append(summary + "\n" + "、".join(shown) + (f"…還有 {more} 人" if more else ""))
+
+    text = "\n\n".join(parts)
+    embed.description = text if len(text) <= 4000 else text[:3990] + "…"
+    embed.set_footer(
+        text="一個人有多個身分組時，每個身分組都會各算一次"
+        if by_role
+        else "總計 = 伺服器內所有非機器人成員，可用下方選單改看特定身分組"
+    )
+    return embed
+
+
+class StatsView(View):
+    """(管理員) 人數統計：選活動 -> 選身分組 (可多選) 或看總計"""
+
+    def __init__(self, owner, rows):
+        super().__init__(timeout=300)
+        self.owner_id = owner.id
+        self.origin = None
+        self.booking_id = None
+        self.role_ids = []
+
+        options = []
+        for b in rows:
+            label = f"{b['event']} | {fmt_date(b['d'], True)} {b['start_time']}-{b['end_time']}"
+            options.append(
+                discord.SelectOption(
+                    label=label[:100],
+                    value=str(b["id"]),
+                    description=MODE_LABEL.get(b["mode"], b["mode"]),
+                )
+            )
+        self.select = Select(placeholder="選擇活動", options=options, row=0)
+        self.select.callback = self.on_select
+        self.add_item(self.select)
+
+        self.role_select = discord.ui.RoleSelect(
+            placeholder="選擇要檢視的身分組 (可多選，按「總計」回到總計)",
+            min_values=1,
+            max_values=10,
+            row=1,
+        )
+        self.role_select.callback = self.on_roles
+        self.add_item(self.role_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ 這不是你的選單", ephemeral=True)
+            return False
+        return True
+
+    def current(self):
+        """目前選到的活動 (已被刪除就回傳 None)"""
+        if self.booking_id is None:
+            return None
+        return next((b for b in load_bookings() if b["id"] == self.booking_id), None)
+
+    async def render(self, interaction: discord.Interaction):
+        b = self.current()
+        if b is None:
+            self.stop()
+            return await interaction.response.edit_message(
+                content="❌ 這個活動已經不存在了", embed=None, view=None
+            )
+        await interaction.response.edit_message(
+            content=None,
+            embed=stats_embed(interaction.guild, b, self.role_ids),
+            view=self,
+        )
+
+    async def on_select(self, interaction: discord.Interaction):
+        self.booking_id = int(self.select.values[0])
+        for o in self.select.options:
+            o.default = o.value == self.select.values[0]
+        await self.render(interaction)
+
+    async def on_roles(self, interaction: discord.Interaction):
+        if self.booking_id is None:
+            return await reject(interaction, "請先選擇活動")
+        self.role_ids = [r.id for r in self.role_select.values]
+        await self.render(interaction)
+
+    @discord.ui.button(label="總計", emoji="📊", style=discord.ButtonStyle.primary, row=2)
+    async def total_btn(self, interaction: discord.Interaction, button: Button):
+        if self.booking_id is None:
+            return await reject(interaction, "請先選擇活動")
+        self.role_ids = []
+        await self.render(interaction)
+
+    @discord.ui.button(label="重新整理", emoji="🔄", style=discord.ButtonStyle.secondary, row=2)
+    async def reload_btn(self, interaction: discord.Interaction, button: Button):
+        if self.booking_id is None:
+            return await reject(interaction, "請先選擇活動")
+        await self.render(interaction)
+
+    @discord.ui.button(
+        label="變更統計類型", emoji="⚙️", style=discord.ButtonStyle.secondary, row=2
+    )
+    async def mode_btn(self, interaction: discord.Interaction, button: Button):
+        b = self.current()
+        if b is None:
+            return await reject(interaction, "請先選擇活動")
+        booking_id = b["id"]
+
+        async def on_pick(inter: discord.Interaction, mode: str):
+            cur = conn.execute(
+                "SELECT mode FROM bookings_v2 WHERE id = ?", (booking_id,)
+            ).fetchone()
+            if cur is None:
+                text = "❌ 這個活動已經不存在了"
+            elif cur["mode"] == mode:
+                text = "ℹ️ 統計類型沒有變更"
+            else:
+                conn.execute("UPDATE bookings_v2 SET mode = ? WHERE id = ?", (mode, booking_id))
+                removed = conn.execute(
+                    "DELETE FROM attendance WHERE booking_id = ?", (booking_id,)
+                ).rowcount
+                conn.commit()
+                text = f"✅ 已改為「{MODE_LABEL[mode]}」" + (
+                    f"　(清除 {removed} 筆舊回覆)" if removed else ""
+                )
+            await inter.response.edit_message(content=text, view=None)
+            await refresh_calendar(inter.guild)
+            await asyncio.sleep(3)
+            try:
+                await inter.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+        view = ModeView(interaction.user.id, on_pick)
+        view.origin = interaction
+        await interaction.response.send_message(
+            "⚙️ 請選擇新的統計類型\n(改變類型後，舊的報名 / 請假紀錄會被清除)",
+            view=view,
+            ephemeral=True,
+        )
+
+    async def on_timeout(self):
+        if self.origin is not None:
+            try:
+                await self.origin.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+
 def admin_embed() -> discord.Embed:
     embed = discord.Embed(
         title="🛠️ 管理員面板",
@@ -1189,6 +1694,9 @@ def admin_embed() -> discord.Embed:
     embed.add_field(name="🎨 行事曆外觀", value="標題、顏色、未來顯示筆數", inline=False)
     embed.add_field(name="⚙️ 預約限制", value="最多預約幾天後、單次最長幾小時", inline=False)
     embed.add_field(name="🔄 刷新行事曆", value="立即清除過期並更新", inline=False)
+    embed.add_field(
+        name="📊 人數統計", value="查看活動報名 / 請假，可依身分組檢視", inline=False
+    )
     return embed
 
 
@@ -1259,6 +1767,21 @@ class AdminView(View):
             name="單次最長", value=f"{max_h} 小時" if max_h else "不限制", inline=True
         )
         await interaction.response.send_message(embed=embed, ephemeral=True, delete_after=30)
+
+    @discord.ui.button(
+        label="人數統計", emoji="📊", style=discord.ButtonStyle.primary,
+        custom_id="admin:stats", row=0,
+    )
+    async def stats_btn(self, interaction: discord.Interaction, button: Button):
+        n = now()
+        rows = [b for b in load_bookings() if b["kind"] == "event" and b["end_dt"] > n][:25]
+        if not rows:
+            return await reject(interaction, "目前沒有重要活動")
+        view = StatsView(interaction.user, rows)
+        view.origin = interaction
+        await interaction.response.send_message(
+            "📊 請選擇要查看的活動", view=view, ephemeral=True
+        )
 
     @discord.ui.button(
         label="清空某一天", emoji="🗓️", style=discord.ButtonStyle.danger,
