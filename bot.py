@@ -794,6 +794,9 @@ def menu_embed() -> discord.Embed:
     embed.add_field(
         name="🗑️ 取消我的行程", value="取消自己的預約", inline=False
     )
+    embed.add_field(
+        name="✏️ 編輯我的預約", value="修改自己預約的名稱、日期、時間", inline=False
+    )
     embed.add_field(name="📋 我的預約", value="查看你自己的預約", inline=False)
     return embed
 
@@ -832,6 +835,27 @@ class MenuView(View):
         view.origin = interaction
         await interaction.response.send_message(
             "🗑️ 請選擇要取消的行程，再按「確認刪除」", view=view, ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="編輯我的預約", emoji="✏️", style=discord.ButtonStyle.primary,
+        custom_id="menu:edit", row=1,
+    )
+    async def edit_my_btn(self, interaction: discord.Interaction, button: Button):
+        n = now()
+        uid = str(interaction.user.id)
+        rows = [
+            b for b in load_bookings()
+            if b["kind"] == "practice" and b["user"] == uid and b["end_dt"] > n
+        ][:25]
+        if not rows:
+            return await interaction.response.send_message(
+                "❌ 你目前沒有可以編輯的預約", ephemeral=True, delete_after=3
+            )
+        view = EditSelectView(interaction.user, rows, interaction.guild)
+        view.origin = interaction
+        await interaction.response.send_message(
+            "✏️ 請選擇要編輯的預約", view=view, ephemeral=True
         )
 
     @discord.ui.button(
@@ -935,18 +959,29 @@ class EditModal(Modal):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not is_admin(interaction.user):
-            return await reject(interaction, "只有管理員可以編輯")
-
-        exists = conn.execute(
-            "SELECT id FROM bookings_v2 WHERE id = ?", (self.row["id"],)
+        current = conn.execute(
+            "SELECT id, kind, user FROM bookings_v2 WHERE id = ?", (self.row["id"],)
         ).fetchone()
-        if not exists:
+        if not current:
             return await reject(interaction, "這個項目已經不存在了")
+
+        admin = is_admin(interaction.user)
+        if not admin and not (
+            current["kind"] == "practice"
+            and current["user"] == str(interaction.user.id)
+        ):
+            return await reject(interaction, "你沒有權限編輯這個項目")
 
         d, err = parse_any_date(self.date_in.value, self.row["kind"])
         if err:
             return await reject(interaction, err)
+
+        # 一般人不能靠輸入年份繞過「最多預約幾天後」的限制
+        if not admin:
+            limit = get_int("max_days_ahead")
+            if (d - now().date()).days > limit:
+                return await reject(interaction, f"超過 {limit} 天後，無法預約")
+
         err, s, e = validate_slot(
             self.row["kind"], d, self.start.value, self.end.value,
             exclude_id=self.row["id"],
